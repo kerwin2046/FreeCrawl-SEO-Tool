@@ -50,7 +50,26 @@ export {
   configuredProxyUrl,
   effectiveProxyUrl,
   redactUrlSecrets,
+  initHttpClient,
+  setOutboundPolicy,
+  getOutboundPolicy,
+  abortOutboundWaits,
+  createGuardedConnect,
+  systemAddressLookupForUrl,
+  type OutboundPolicy,
 } from './http-client.js';
+export {
+  addressBlocked,
+  choosePinnedAddress,
+  guardStartUrl,
+  inspectStartUrl,
+  ipv4Mapped,
+  AddressRejected,
+  StartUrlRejected,
+  NameLookupFailed,
+  type AddressLookup,
+  type InspectedStartUrl,
+} from './outbound-policy.js';
 export { exportUrlsToJson, type JsonExportOptions } from './json-export.js';
 export { exportUrlsToXml } from './xml-export.js';
 export {

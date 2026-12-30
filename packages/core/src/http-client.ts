@@ -7,15 +7,254 @@ import {
   buildConnector,
   fetch as undiciFetch,
   setGlobalDispatcher,
+  type Dispatcher,
   type Response,
 } from 'undici';
 import { SocksClient, type SocksProxy } from 'socks';
 import { createResilientLookup, type DnsResolverHook } from './dns-resolver.js';
+import {
+  AddressRejected,
+  choosePinnedAddress,
+  type AddressLookup,
+} from './outbound-policy.js';
 
 let dnsInitialized = false;
 /** Effective proxy applied to the global dispatcher on the last call, so we
  *  only rebuild when it actually changes (a second crawl can switch proxy). */
 let lastProxyKey: string | null = null;
+
+/**
+ * Process-wide outbound policy. The desktop and CLI leave this off.
+ * The HTTP service turns `guard` on before the first crawl and keeps it
+ * on: every later `initHttpClient` (including `resolveStartUrl`) rebuilds
+ * the agent with the same check and the shared pacer.
+ */
+export interface OutboundPolicy {
+  guard: boolean;
+  maxRps: number;
+}
+
+const outboundPolicy: OutboundPolicy = { guard: false, maxRps: 0 };
+let policyAgent: Agent | null = null;
+
+/**
+ * Uniform request spacing shared by every worker. Idle time does not bank
+ * tokens: the next grant is at least `1000 / maxRps` ms after the previous
+ * grant. Cancelling a waiter does not leave the following request blocked
+ * for a slot that was never sent.
+ */
+class SharedPacer {
+  private intervalMs = 0;
+  private nextAt = 0;
+  private generation = 0;
+  private tail: Promise<void> = Promise.resolve();
+  private wake: (() => void) | null = null;
+
+  setRps(rps: number): void {
+    this.intervalMs = Number.isFinite(rps) && rps > 0 ? 1000 / rps : 0;
+  }
+
+  abortWaiters(): void {
+    this.generation += 1;
+    this.nextAt = 0;
+    const wake = this.wake;
+    this.wake = null;
+    wake?.();
+  }
+
+  acquire(): Promise<void> {
+    if (this.intervalMs <= 0) return Promise.resolve();
+    const generation = this.generation;
+    const run = this.tail.then(() => this.waitTurn(generation));
+    this.tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private waitTurn(generation: number): Promise<void> {
+    if (generation !== this.generation) return Promise.reject(abortError());
+    const now = performance.now();
+    const scheduled = Math.max(now, this.nextAt);
+    const waitMs = scheduled - now;
+    const finish = (): void => {
+      if (generation !== this.generation) throw abortError();
+      this.nextAt = performance.now() + this.intervalMs;
+    };
+    if (waitMs <= 0) {
+      finish();
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.wake = null;
+        try {
+          finish();
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, waitMs);
+      this.wake = () => {
+        clearTimeout(timer);
+        reject(abortError());
+      };
+    });
+  }
+}
+
+const sharedPacer = new SharedPacer();
+
+function abortError(): Error {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+class RejectedController implements Dispatcher.DispatchController {
+  #aborted = true;
+  #paused = false;
+  #reason: Error | null;
+  rawHeaders: Buffer[] | string[] | null = null;
+  rawTrailers: Buffer[] | string[] | null = null;
+  constructor(reason: Error) {
+    this.#reason = reason;
+  }
+  get aborted(): boolean {
+    return this.#aborted;
+  }
+  get paused(): boolean {
+    return this.#paused;
+  }
+  get reason(): Error | null {
+    return this.#reason;
+  }
+  abort(reason: Error): void {
+    this.#aborted = true;
+    this.#reason = reason;
+  }
+  pause(): void {
+    this.#paused = true;
+  }
+  resume(): void {
+    this.#paused = false;
+  }
+}
+
+class GuardingAgent extends Agent {
+  readonly #pace: SharedPacer;
+
+  constructor(guard: boolean, pacer: SharedPacer) {
+    const connect = guard
+      ? createGuardedConnect(
+          systemAddressLookup,
+          buildConnector({ autoSelectFamily: false } as buildConnector.BuildOptions),
+        )
+      : undefined;
+    super({
+      connections: 128,
+      pipelining: 1,
+      keepAliveTimeout: 60_000,
+      keepAliveMaxTimeout: 120_000,
+      headersTimeout: 10_000,
+      bodyTimeout: 30_000,
+      ...(connect ? { connect } : {}),
+    });
+    this.#pace = pacer;
+  }
+
+  override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
+    void this.#pace.acquire().then(
+      () => {
+        try {
+          const accepted = super.dispatch(opts, handler);
+          if (!accepted) {
+            handler.onResponseError?.(new RejectedController(new Error('outbound dispatcher is busy')), new Error('outbound dispatcher is busy'));
+          }
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error('outbound dispatch failed');
+          handler.onResponseError?.(new RejectedController(error), error);
+        }
+      },
+      (err: unknown) => {
+        const error = err instanceof Error ? err : abortError();
+        handler.onResponseError?.(new RejectedController(error), error);
+      },
+    );
+    return true;
+  }
+}
+
+export function getOutboundPolicy(): OutboundPolicy {
+  return { ...outboundPolicy };
+}
+
+export function setOutboundPolicy(next: OutboundPolicy): void {
+  outboundPolicy.guard = next.guard;
+  outboundPolicy.maxRps = next.maxRps;
+  sharedPacer.setRps(next.maxRps);
+  // The next initHttpClient must rebuild. A cached direct or proxy agent
+  // would drop the connect check.
+  lastProxyKey = null;
+}
+
+/** Drop HTTP requests still waiting for a rate slot. In-flight sockets are
+ *  aborted by the crawler's own stop path. */
+export function abortOutboundWaits(): void {
+  sharedPacer.abortWaiters();
+}
+
+function systemAddressLookup(hostname: string): Promise<string[]> {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  if (!host) return Promise.reject(new AddressRejected());
+  if (isIP(host) !== 0) return Promise.resolve([host]);
+  return new Promise((resolve, reject) => {
+    dns.lookup(host, { all: true, verbatim: true }, (err, addresses) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const found = addresses.map((item) => item.address).filter((item) => item.length > 0);
+      if (found.length === 0) {
+        reject(new AddressRejected());
+        return;
+      }
+      resolve(found);
+    });
+  });
+}
+
+export const systemAddressLookupForUrl: AddressLookup = (hostname) => systemAddressLookup(hostname);
+
+/**
+ * One lookup, then connect to the pinned IP. `servername` keeps TLS SNI on
+ * the original hostname. The inner connector must not resolve again.
+ */
+export function createGuardedConnect(
+  lookup: (hostname: string) => Promise<string[]>,
+  inner: buildConnector.connector,
+): buildConnector.connector {
+  return (options, callback) => {
+    const original = options.hostname.replace(/^\[|\]$/g, '');
+    lookup(original).then(
+      (addresses) => {
+        let pinned: string;
+        try {
+          pinned = choosePinnedAddress(addresses);
+        } catch (err) {
+          callback(err instanceof Error ? err : new AddressRejected(), null);
+          return;
+        }
+        const servername = options.servername ?? (isIP(original) === 0 ? original : undefined);
+        inner({ ...options, hostname: pinned, servername }, callback);
+      },
+      (err: unknown) => {
+        callback(err instanceof Error ? err : new AddressRejected(), null);
+      },
+    );
+  };
+}
 
 /** Resilient DNS lookup from the last direct-mode init, reused when building
  *  the lenient (TLS-relaxed) dispatcher below. */
@@ -132,11 +371,38 @@ export function initHttpClient(opts: { proxyOverride?: string; onDnsEvent?: DnsR
     dns.setDefaultResultOrder('ipv4first');
   }
 
+  if (outboundPolicy.guard || outboundPolicy.maxRps > 0) {
+    const key = outboundPolicy.guard ? '<axon-guard>' : '<axon-pace>';
+    if (key === lastProxyKey && policyAgent) return;
+    lastProxyKey = key;
+    if (lenientDispatcher) {
+      const stale = lenientDispatcher;
+      void stale.close().catch(() => stale.destroy().catch(() => undefined));
+    }
+    lenientDispatcher = null;
+    if (policyAgent) {
+      const stale = policyAgent;
+      void stale.close().catch(() => stale.destroy().catch(() => undefined));
+    }
+    // No proxy and no public-DNS / DoH fallback. ALPN probes use
+    // directModeLookup, which stays null so they cannot skip the check.
+    directMode = true;
+    sharedResilientLookup = null;
+    policyAgent = new GuardingAgent(outboundPolicy.guard, sharedPacer);
+    setGlobalDispatcher(policyAgent);
+    return;
+  }
+
   const proxyUrl = effectiveProxyUrl(opts.proxyOverride);
 
   const key = proxyUrl || '<direct>';
   if (key === lastProxyKey) return;
   lastProxyKey = key;
+  if (policyAgent) {
+    const stalePolicy = policyAgent;
+    policyAgent = null;
+    void stalePolicy.close().catch(() => stalePolicy.destroy().catch(() => undefined));
+  }
   // Effective transport changed — drop the cached lenient dispatcher so it
   // rebuilds against the new proxy/direct state and DNS lookup. Close the
   // stale Agent first so its keep-alive socket pool is released now instead
@@ -230,6 +496,8 @@ export function effectiveProxyUrl(override?: string): string {
  * just to relax TLS) or before `initHttpClient` has run in direct mode.
  */
 export function buildLenientDispatcher(): Agent | null {
+  // A TLS-relaxed retry must not open a second path around the address check.
+  if (outboundPolicy.guard) return null;
   if (!directMode || !sharedResilientLookup) return null;
   if (lenientDispatcher) return lenientDispatcher;
   lenientDispatcher = new Agent({
